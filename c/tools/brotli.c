@@ -80,10 +80,16 @@ static int ms_open(const char* filename, int oflag, int pmode) {
 
 #if defined(_WIN32)
 typedef HANDLE BrotliThread;
+typedef LPTHREAD_START_ROUTINE ThreadWorker;
+#define THREAD_FUNC(name) static DWORD WINAPI name(LPVOID opaque)
 #elif defined(__EMSCRIPTEN__)
 typedef void* BrotliThread;
 #else
 typedef pthread_t BrotliThread;
+#endif
+#if !defined(_WIN32)
+typedef void* (*ThreadWorker)(void*);
+#define THREAD_FUNC(name) static void* name(void* opaque)
 #endif
 
 #if defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 200809L)
@@ -178,6 +184,9 @@ typedef struct {
   int64_t input_file_length;  /* -1, if impossible to calculate */
   FILE* fin;
   FILE* fout;
+  struct FileWorker* writer;
+  struct FileWorker* reader;
+  BROTLI_BOOL reader_eof;
 
   /* I/O buffers */
   size_t available_in;
@@ -783,8 +792,9 @@ static void PrintHelp(const char* name, BROTLI_BOOL error) {
 "  -q NUM, --quality=NUM       compression level (%d-%d)\n",
           BROTLI_MIN_QUALITY, BROTLI_MAX_QUALITY);
   fprintf(media,
-"  -T NUM, --threads=NUM       compression threads (0: automatic; default:serial)\n"
-"                              standard Brotli stream stitching for files\n"
+"  -T NUM, --threads=NUM       threads (0: automatic; default: serial)\n"
+"                              compress chunks or decode files in parallel;\n"
+"                              overlap reading, decoding and writing for one\n"
 "  -t, --test                  test compressed file integrity\n"
 "  -v, --verbose               verbose mode\n");
   fprintf(media,
@@ -1154,11 +1164,13 @@ static BROTLI_BOOL CloseFiles(Context* context, BROTLI_BOOL rm_input,
 }
 
 static const size_t kFileBufferSize = 1 << 19;
+/* Split each existing I/O buffer in half for double-buffered transfers. */
+static const size_t kTransferSize = 1 << 18;
 
 static void InitializeBuffers(Context* context) {
   context->available_in = 0;
   context->next_in = NULL;
-  context->available_out = kFileBufferSize;
+  context->available_out = context->writer ? kTransferSize : kFileBufferSize;
   context->next_out = context->output;
   context->total_in = 0;
   context->total_out = 0;
@@ -1170,10 +1182,14 @@ static void InitializeBuffers(Context* context) {
 /* This method might give the false-negative result.
    However, after an empty / incomplete read it should tell the truth. */
 static BROTLI_BOOL HasMoreInput(Context* context) {
+  if (context->reader) return !context->reader_eof;
   return feof(context->fin) ? BROTLI_FALSE : BROTLI_TRUE;
 }
 
+static BROTLI_BOOL TakeInput(Context* context);
+
 static BROTLI_BOOL ProvideInput(Context* context) {
+  if (context->reader) return TakeInput(context);
   context->available_in =
       fread(context->input, 1, kFileBufferSize, context->fin);
   context->total_in += context->available_in;
@@ -1186,12 +1202,15 @@ static BROTLI_BOOL ProvideInput(Context* context) {
   return BROTLI_TRUE;
 }
 
+static BROTLI_BOOL QueueOutput(Context* context, size_t size);
+
 /* Internal: should be used only in Provide-/Flush-Output. */
 static BROTLI_BOOL WriteOutput(Context* context) {
   size_t out_size = (size_t)(context->next_out - context->output);
   context->total_out += out_size;
   if (out_size == 0) return BROTLI_TRUE;
   if (context->test_integrity) return BROTLI_TRUE;
+  if (context->writer) return QueueOutput(context, out_size);
 
   fwrite(context->output, 1, out_size, context->fout);
   if (ferror(context->fout)) {
@@ -1204,7 +1223,7 @@ static BROTLI_BOOL WriteOutput(Context* context) {
 
 static BROTLI_BOOL ProvideOutput(Context* context) {
   if (!WriteOutput(context)) return BROTLI_FALSE;
-  context->available_out = kFileBufferSize;
+  context->available_out = context->writer ? kTransferSize : kFileBufferSize;
   context->next_out = context->output;
   return BROTLI_TRUE;
 }
@@ -1318,11 +1337,7 @@ static BROTLI_BOOL ConfigureParallelEncoder(BrotliEncoderState* state,
   return BROTLI_TRUE;
 }
 
-#if defined(_WIN32)
-static DWORD WINAPI ParallelCompressWorker(LPVOID opaque) {
-#else
-static void* ParallelCompressWorker(void* opaque) {
-#endif
+THREAD_FUNC(ParallelCompressWorker) {
   ParallelCompressJob* job = (ParallelCompressJob*)opaque;
   BrotliEncoderState* state = BrotliEncoderCreateInstance(NULL, NULL, NULL);
   job->ok = BROTLI_FALSE;
@@ -1338,25 +1353,21 @@ static void* ParallelCompressWorker(void* opaque) {
     }
   }
   if (state != NULL) BrotliEncoderDestroyInstance(state);
-#if defined(_WIN32)
   return 0;
-#else
-  return NULL;
-#endif
 }
 
-static BROTLI_BOOL StartParallelThread(BrotliThread* thread,
-                                       ParallelCompressJob* job) {
+static BROTLI_BOOL StartParallelThread(BrotliThread* thread, ThreadWorker worker,
+                                       void* job) {
 #if defined(_WIN32)
-  *thread = CreateThread(NULL, 0, ParallelCompressWorker, job, 0, NULL);
+  *thread = CreateThread(NULL, 0, worker, job, 0, NULL);
   return TO_BROTLI_BOOL(*thread != NULL);
 #elif defined(__EMSCRIPTEN__)
   (void)thread;
+  (void)worker;
   (void)job;
   return BROTLI_FALSE;
 #else
-  return TO_BROTLI_BOOL(pthread_create(thread, NULL, ParallelCompressWorker,
-                                        job) == 0);
+  return TO_BROTLI_BOOL(pthread_create(thread, NULL, worker, job) == 0);
 #endif
 }
 
@@ -1499,7 +1510,8 @@ static BROTLI_BOOL CompressFileParallel(Context* context, int lgwin,
     }
     if (is_ok) {
       for (started = 0; started < batch_count; ++started) {
-        if (!StartParallelThread(&threads[started], &jobs[started])) {
+        if (!StartParallelThread(&threads[started], ParallelCompressWorker,
+                                 &jobs[started])) {
           is_ok = BROTLI_FALSE;
           break;
         }
@@ -1661,7 +1673,10 @@ static BROTLI_BOOL DecompressFile(Context* context) {
       if (!FlushOutput(context)) return BROTLI_FALSE;
       BROTLI_BOOL has_more_input = (context->available_in != 0);
       int extra_char = EOF;
-      if (!has_more_input) {
+      if (!has_more_input && context->reader) {
+        if (HasMoreInput(context) && !ProvideInput(context)) return BROTLI_FALSE;
+        has_more_input = TO_BROTLI_BOOL(context->available_in != 0);
+      } else if (!has_more_input) {
         extra_char = fgetc(context->fin);
         if (extra_char != EOF) {
           has_more_input = BROTLI_TRUE;
@@ -1722,27 +1737,291 @@ static BROTLI_BOOL DecompressFile(Context* context) {
   }
 }
 
-static BROTLI_BOOL DecompressFiles(Context* context) {
-  while (NextFile(context)) {
-    BROTLI_BOOL is_ok = BROTLI_TRUE;
-    BROTLI_BOOL rm_input = BROTLI_FALSE;
-    BROTLI_BOOL rm_output = BROTLI_TRUE;
-    if (!InitDecoder(context)) return BROTLI_FALSE;
-    is_ok = OpenFiles(context);
-    if (is_ok && !context->current_input_path &&
-        !context->force_overwrite && isatty(STDIN_FILENO)) {
-      fprintf(stderr, "Use -h help. Use -f to force input from a terminal.\n");
-      is_ok = BROTLI_FALSE;
+/* A single stream needs one decoder history. Each I/O worker swaps a buffer
+   with the decoder, so all three stages can run without copying payloads. */
+#if !defined(__EMSCRIPTEN__)
+typedef struct FileWorker {
+  BrotliThread thread;
+  FILE* file;
+  uint8_t* data;
+  size_t size;
+  int error;
+  BROTLI_BOOL done;
+#if defined(_WIN32)
+  CRITICAL_SECTION lock;
+  CONDITION_VARIABLE changed;
+#else
+  pthread_mutex_t lock;
+  pthread_cond_t changed;
+#endif
+} FileWorker;
+
+#if defined(_WIN32)
+#define WorkerLock(w) EnterCriticalSection(&(w)->lock)
+#define WorkerUnlock(w) LeaveCriticalSection(&(w)->lock)
+#define WorkerWait(w) SleepConditionVariableCS(&(w)->changed, &(w)->lock, INFINITE)
+#define WorkerSignal(w) WakeConditionVariable(&(w)->changed)
+#else
+#define WorkerLock(w) pthread_mutex_lock(&(w)->lock)
+#define WorkerUnlock(w) pthread_mutex_unlock(&(w)->lock)
+#define WorkerWait(w) pthread_cond_wait(&(w)->changed, &(w)->lock)
+#define WorkerSignal(w) pthread_cond_signal(&(w)->changed)
+#endif
+
+THREAD_FUNC(ReadWorker) {
+  FileWorker* w = (FileWorker*)opaque;
+  WorkerLock(w);
+  while (!w->done) {
+    while (w->size && !w->done) WorkerWait(w);
+    if (w->done) break;
+    w->size = fread(w->data, 1, kTransferSize, w->file);
+    if (ferror(w->file)) w->error = errno ? errno : EIO;
+    w->done = TO_BROTLI_BOOL(w->error || feof(w->file) || !w->size);
+    WorkerSignal(w);
+  }
+  WorkerUnlock(w);
+  return 0;
+}
+
+static BROTLI_BOOL TakeInput(Context* context) {
+  FileWorker* w = context->reader;
+  uint8_t* data = context->input;
+  WorkerLock(w);
+  while (!w->size && !w->done) WorkerWait(w);
+  if (w->error) {
+    fprintf(stderr, "failed to read input [%s]: %s\n",
+            PrintablePath(context->current_input_path), strerror(w->error));
+    WorkerUnlock(w);
+    return BROTLI_FALSE;
+  }
+  context->reader_eof = w->done;
+  context->next_in = context->input = w->data;
+  context->available_in = w->size;
+  context->total_in += w->size;
+  w->data = data;
+  w->size = 0;
+  WorkerSignal(w);
+  WorkerUnlock(w);
+  return BROTLI_TRUE;
+}
+
+THREAD_FUNC(WriteWorker) {
+  FileWorker* w = (FileWorker*)opaque;
+  WorkerLock(w);
+  for (;;) {
+    while (!w->size && !w->done) WorkerWait(w);
+    if (!w->size) break;
+    if (fwrite(w->data, 1, w->size, w->file) != w->size || ferror(w->file)) {
+      w->error = errno ? errno : EIO;
     }
-    if (is_ok) is_ok = DecompressFile(context);
-    if (context->decoder) BrotliDecoderDestroyInstance(context->decoder);
-    context->decoder = NULL;
-    rm_output = !is_ok;
-    rm_input = !rm_output && context->junk_source;
-    if (!CloseFiles(context, rm_input, rm_output)) is_ok = BROTLI_FALSE;
-    if (!is_ok) return BROTLI_FALSE;
+    w->size = 0;
+    WorkerSignal(w);
+  }
+  WorkerUnlock(w);
+  return 0;
+}
+
+static BROTLI_BOOL QueueOutput(Context* context, size_t size) {
+  FileWorker* w = context->writer;
+  uint8_t* data = context->output;
+  WorkerLock(w);
+  while (w->size) WorkerWait(w);
+  if (w->error) {
+    WorkerUnlock(w);
+    return BROTLI_FALSE;
+  }
+  context->output = w->data;
+  w->data = data;
+  w->size = size;
+  WorkerSignal(w);
+  WorkerUnlock(w);
+  return BROTLI_TRUE;
+}
+
+static void DestroyFileWorker(FileWorker* w) {
+#if defined(_WIN32)
+  DeleteCriticalSection(&w->lock);
+#else
+  pthread_cond_destroy(&w->changed);
+  pthread_mutex_destroy(&w->lock);
+#endif
+}
+
+static FileWorker* StartFileWorker(FileWorker* w, FILE* file, uint8_t* buffer,
+                                   ThreadWorker fn) {
+  memset(w, 0, sizeof(*w));
+  w->file = file;
+  w->data = buffer + kTransferSize;
+#if defined(_WIN32)
+  InitializeCriticalSection(&w->lock);
+  InitializeConditionVariable(&w->changed);
+#else
+  if (pthread_mutex_init(&w->lock, NULL) != 0) return NULL;
+  if (pthread_cond_init(&w->changed, NULL) != 0) {
+    pthread_mutex_destroy(&w->lock);
+    return NULL;
+  }
+#endif
+  if (StartParallelThread(&w->thread, fn, w)) return w;
+  DestroyFileWorker(w);
+  return NULL;
+}
+
+static void StopFileWorker(FileWorker* w) {
+  WorkerLock(w);
+  w->done = BROTLI_TRUE;
+  WorkerSignal(w);
+  WorkerUnlock(w);
+  JoinParallelThread(w->thread);
+  DestroyFileWorker(w);
+}
+
+static BROTLI_BOOL DecompressPipelined(Context* context, size_t limit) {
+  FileWorker reader, writer;
+  BROTLI_BOOL ok;
+  if (!context->test_integrity) {
+    context->writer = StartFileWorker(&writer, context->fout, context->output,
+                                      WriteWorker);
+  }
+  /* Never read ahead on pipes: joining a blocked reader could hang on error. */
+  if (limit > (context->writer ? 2u : 1u) &&
+      context->input_file_length > (int64_t)kTransferSize) {
+    context->reader_eof = BROTLI_FALSE;
+    context->reader = StartFileWorker(&reader, context->fin, context->input,
+                                      ReadWorker);
+  }
+  ok = DecompressFile(context);
+  if (context->reader) {
+    StopFileWorker(&reader);
+    context->reader = NULL;
+    context->input = context->buffer;
+  }
+  if (context->writer) {
+    StopFileWorker(&writer);
+    context->writer = NULL;
+    context->output = context->buffer + kFileBufferSize;
+    if (writer.error) {
+      fprintf(stderr, "failed to write output [%s]: %s\n",
+              PrintablePath(context->current_output_path), strerror(writer.error));
+      ok = BROTLI_FALSE;
+    }
+  }
+  return ok;
+}
+#else
+static BROTLI_BOOL TakeInput(Context* context) {
+  (void)context;
+  return BROTLI_FALSE;
+}
+static BROTLI_BOOL QueueOutput(Context* context, size_t size) {
+  (void)context;
+  (void)size;
+  return BROTLI_FALSE;
+}
+#define DecompressPipelined(context, limit) DecompressFile(context)
+#endif
+
+static BROTLI_BOOL DecompressOne(Context* context, size_t limit) {
+  BROTLI_BOOL ok;
+  if (!InitDecoder(context)) return BROTLI_FALSE;
+  ok = OpenFiles(context);
+  if (ok && !context->current_input_path &&
+      !context->force_overwrite && isatty(STDIN_FILENO)) {
+    fprintf(stderr, "Use -h help. Use -f to force input from a terminal.\n");
+    ok = BROTLI_FALSE;
+  }
+  if (ok) {
+    ok = limit > 1 ? DecompressPipelined(context, limit) : DecompressFile(context);
+  }
+  BrotliDecoderDestroyInstance(context->decoder);
+  context->decoder = NULL;
+  if (!CloseFiles(context, ok && context->junk_source, !ok)) ok = BROTLI_FALSE;
+  return ok;
+}
+
+typedef struct {
+  Context context;
+  BrotliThread thread;
+  BROTLI_BOOL ok;
+} DecodeJob;
+
+THREAD_FUNC(DecodeWorker) {
+  DecodeJob* job = (DecodeJob*)opaque;
+  job->ok = DecompressOne(&job->context, 1);
+  return 0;
+}
+
+static BROTLI_BOOL FinishDecodeJobs(DecodeJob* jobs, size_t count) {
+  BROTLI_BOOL ok = BROTLI_TRUE;
+  size_t i;
+  for (i = 0; i < count; ++i) {
+    JoinParallelThread(jobs[i].thread);
+    if (!jobs[i].ok) ok = BROTLI_FALSE;
+    free(jobs[i].context.buffer);
+    free(jobs[i].context.modified_path);
+  }
+  return ok;
+}
+
+static BROTLI_BOOL CanDecodeInParallel(const Context* context,
+                                       const DecodeJob* jobs, size_t count) {
+  size_t i;
+  if (!context->current_input_path || context->input_file_length < 0 ||
+      context->junk_source || context->force_overwrite) return BROTLI_FALSE;
+  if (context->test_integrity) return BROTLI_TRUE;
+  /* The input may be an earlier job's unfinished output (e.g. x.br.br
+     followed by x.br). Exclusive creation protects against output aliases. */
+  for (i = 0; i < count; ++i) {
+    const char* output = jobs[i].context.current_output_path;
+    if (!strcmp(output, context->current_input_path) ||
+        IsSameFile(output, context->current_input_path)) return BROTLI_FALSE;
   }
   return BROTLI_TRUE;
+}
+
+static BROTLI_BOOL DecompressFiles(Context* context) {
+  size_t limit = context->threads_set && ParallelThreadsSupported() ?
+      (size_t)ResolveThreadCount(context->threads) : 1;
+  const size_t file_threads = limit;
+  DecodeJob* jobs = NULL;
+  size_t count = 0;
+  BROTLI_BOOL ok = BROTLI_TRUE;
+  if (limit > context->input_count) limit = context->input_count;
+  if (limit > 1 && !context->write_to_stdout) {
+    jobs = (DecodeJob*)calloc(limit, sizeof(*jobs));
+  }
+  while (NextFile(context)) {
+    if (jobs && CanDecodeInParallel(context, jobs, count)) {
+      DecodeJob* job = &jobs[count];
+      Context* c = &job->context;
+      *c = *context;
+      c->buffer = (uint8_t*)malloc(2 * kFileBufferSize);
+      c->modified_path = (char*)malloc(strlen(context->modified_path) + 1);
+      if (c->buffer && c->modified_path) {
+        c->input = c->buffer;
+        c->output = c->buffer + kFileBufferSize;
+        strcpy(c->modified_path, context->modified_path);
+        c->current_output_path = c->modified_path;
+        if (StartParallelThread(&job->thread, DecodeWorker, job)) {
+          if (++count == limit) {
+            ok = FinishDecodeJobs(jobs, count);
+            count = 0;
+            if (!ok) break;
+          }
+          continue;
+        }
+      }
+      free(c->buffer);
+      free(c->modified_path);
+    }
+    ok = FinishDecodeJobs(jobs, count);
+    count = 0;
+    if (ok) ok = DecompressOne(context, file_threads);
+    if (!ok) break;
+  }
+  if (!FinishDecodeJobs(jobs, count)) ok = BROTLI_FALSE;
+  free(jobs);
+  return ok;
 }
 
 static BROTLI_BOOL CompressFile(Context* context, BrotliEncoderState* s) {
@@ -1949,6 +2228,9 @@ int main(int argc, char** argv) {
   context.current_output_path = NULL;
   context.fin = NULL;
   context.fout = NULL;
+  context.writer = NULL;
+  context.reader = NULL;
+  context.reader_eof = BROTLI_FALSE;
 
   command = ParseParams(&context);
 

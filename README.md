@@ -12,7 +12,7 @@ brotli
 │   ├── -# / -q N                压缩级别（-# 等价 -q #，0-9；-q 0-11）
 │   ├── -w N / --lgwin=N         LZ77 窗口大小，2^N - 16（0 自动；10-24）
 │   ├── --large_window=N         不兼容大窗口位流（0, 10-30），非 RFC 7932
-│   ├── -T N / --threads=N       多线程并行压缩（0=按核数自动；默认串行）
+│   ├── -T N / --threads=N       多线程压缩与解压（0=按核数自动；默认串行）
 │   ├── -o FILE                  指定输出文件（仅限单输入）
 │   ├── -S SUF / --suffix=SUF    输出后缀（默认 .br）
 │   ├── -D FILE / --dictionary   使用 FILE 作为 raw（LZ77）字典
@@ -40,7 +40,10 @@ No runtime dependencies beyond the system C library; POSIX links `pthread`, Wind
 
 ## How it differs from upstream
 
-- **`-T N` / `--threads N`** — multi-threaded compression for large regular files (>16 MiB). Output is a single standard Brotli stream, decodable by any existing decoder. `-T 0` picks the core count automatically; files ≤16 MiB or `N=1` fall back to the serial path, so existing scripts are unchanged.
+- **`-T N` / `--threads=N`** — use `-T 0` for the CPU count. Omitting `-T` or using `-T 1` keeps processing serial.
+  - Compression splits regular files larger than 16 MiB into chunks and emits one standard Brotli stream.
+  - `brotli -d -T 4 a.br b.br` decodes independent files concurrently. `-t` also checks files in parallel. With `-f`, `-j`, or standard streams, files are processed in order.
+  - `brotli -d -T 0 a.br -o result` overlaps decoding and writing with two threads. With at least three threads available, it also reads ahead on seekable files larger than 256 KiB. A standard stream can reference earlier output, so only one thread decodes it. Speedups depend on storage and data.
 - All other flags, defaults, and behaviour match upstream `brotli 1.2.0`.
 
 ## Build
